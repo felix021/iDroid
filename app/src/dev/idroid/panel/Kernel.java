@@ -205,9 +205,13 @@ final class Kernel {
                 && panelPrefs.getBoolean(SileoBootstrap.ENABLED + device.model, false);
         PhoneDisplay display = null, lighter = null;
         String macPanelSpec = null;
+        boolean fast = device == Device.PHONE && !safe && Gpu.phoneProfileAvailable(c)
+                && c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                        .getBoolean(PhoneProfile.ENABLED, true);
+        Gpu.PhoneBoot phone = new Gpu.PhoneBoot(fast);
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
-            int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
+            int quality = prefs.getInt(PhoneDisplay.SCALE, fast ? 2 : 3);
             int points = prefs.getInt(PhoneDisplay.WIDTH, 390);
             try {
                 display = Device.phoneDisplay(c, points, quality).effective(extra);
@@ -250,7 +254,7 @@ final class Kernel {
             prepThread.start();
             Runnable awaitPrep = () -> BootWait.joinUninterruptibly(prepThread);
             try {
-                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep);
+                gpu = Gpu.start(c, home, display, lighter, camera, awaitPrep, phone);
             } finally {
                 awaitPrep.run();
             }
@@ -280,6 +284,9 @@ final class Kernel {
             Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
             return State.FAILED;
         }
+        if (device == Device.PHONE)
+            c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE).edit()
+                    .putString("last-renderer", phone.renderer).putInt("last-mask", phone.applied).apply();
         cmd.addAll(gpu);
         if (device == Device.PHONE) {
             // The picture drawn on the CPU is the lighter one (Gpu.start gave a host for the
@@ -356,11 +363,13 @@ final class Kernel {
         }
         try {
             LogShare.beforeBoot(home);
-            process = new ProcessBuilder(cmd)
+            ProcessBuilder kernel = new ProcessBuilder(cmd)
                     .directory(home)
                     .redirectErrorStream(true)
-                    .redirectOutput(new File(home, "ikernel.log"))
-                    .start();
+                    .redirectOutput(new File(home, "ikernel.log"));
+            if (phone.applied != 0)
+                kernel.environment().put("IDROID_UI_CPUS", Integer.toHexString(phone.applied));
+            process = kernel.start();
             if (enableIap) carPlayBluetoothBoot = thisBoot;
             synchronized (boot) {
                 boot.launched = android.os.SystemClock.elapsedRealtime();

@@ -1469,9 +1469,23 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(resolved, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
-    log_program(base ? base + 1 : resolved);
-    ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
+    const char* comm = base ? base + 1 : resolved;
+    prctl(PR_SET_NAME, comm, 0, 0, 0);
+    log_program(comm);
+    ipc::set_task_comm(ipc::current_task(), comm);
+    // Pin the UI processes before they create rendering threads. The app passes the mask
+    // only for a phone performance profile with a separated performance cluster.
+    if (!strcmp(comm, "SpringBoard") || !strcmp(comm, "backboardd")) {
+      if (const char* mask = getenv("IDROID_UI_CPUS")) {
+        cpu_set_t cpus;
+        CPU_ZERO(&cpus);
+        unsigned long bits = strtoul(mask, nullptr, 16);
+        for (unsigned i = 0; bits; ++i, bits >>= 1)
+          if (bits & 1) CPU_SET(i, &cpus);
+        if (sched_setaffinity(0, sizeof cpus, &cpus) != 0)
+          ILOG(kLoad, "UI CPU affinity failed: %s", strerror(errno));
+      }
+    }
   }
 
   trap::end_open_exec();

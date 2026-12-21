@@ -501,6 +501,11 @@ public class GpuDriverTest {
 
     public static void main(String[] args) throws Exception {
         checkDriverPolicy();
+        Gpu.DriverMode modeAuto = Gpu.DriverMode.AUTO, modeSystem = Gpu.DriverMode.SYSTEM, modeTurnip = Gpu.DriverMode.TURNIP;
+        if (Gpu.preferred(modeAuto, true, 0xfc) != modeTurnip || Gpu.preferred(modeAuto, true, 0) != modeSystem
+                || Gpu.preferred(modeSystem, true, 0xfc) != modeSystem || Gpu.preferred(modeTurnip, true, 0) != modeTurnip
+                || Gpu.preferred(modeAuto, false, 0) != modeAuto)
+            throw new AssertionError("phone driver preference");
         checkProbeMessages();
         checkAttempts();
         checkCachedDriver("none");

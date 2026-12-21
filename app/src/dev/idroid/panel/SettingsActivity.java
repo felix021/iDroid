@@ -1062,6 +1062,9 @@ public final class SettingsActivity extends Activity {
                     "tall screen immersive tall screen aspect black bars vertical room "
                             + searchTranslations(R.string.phone_immersive_detail),
                     Page.DISPLAY, R.drawable.ic_ui_home_display, indigo);
+            indexSetting(R.string.phone_performance,
+                    "performance profile cores turnip driver 性能 配置 核心 调度", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
             indexSetting(R.string.phone_pixel_perfect,
                     "pixel perfect alignment 像素 精确 对齐", Page.DISPLAY,
                     R.drawable.ic_ui_home_display, indigo);
@@ -1190,6 +1193,15 @@ public final class SettingsActivity extends Activity {
                 }
                 indexSetting(R.string.settings_right_edge_home,
                         "right edge back gesture home 右边缘 返回 手势 主屏幕", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.nav_left,
+                        "left edge back gesture home native 左边缘 左侧 返回 手势 主屏幕", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.nav_right,
+                        "right edge back gesture home native 右边缘 右侧 返回 手势 主屏幕", Page.CONTROLS,
+                        R.drawable.ic_ui_home_controls, purple);
+                indexSetting(R.string.settings_quick_tray,
+                        "quick tray handle edge actions 快捷工具栏 把手 边缘 快捷操作", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_pin_screen,
                         "pin screen lock task block gestures 固定屏幕 屏蔽手势", Page.CONTROLS,
@@ -1579,10 +1591,19 @@ public final class SettingsActivity extends Activity {
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
-            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
-                    prefs.getInt(PhoneDisplay.SCALE, 3));
-            phoneDisplay = display;
+            boolean supported = Gpu.phoneProfileAvailable(this);
+            boolean fast = supported && prefs.getBoolean(PhoneProfile.ENABLED, true);
             LinearLayout screen = group(getString(R.string.phone_display));
+            if (supported) {
+                ui.switchRow(screen, getString(R.string.phone_performance, Build.MODEL),
+                        getString(R.string.phone_performance_detail), fast, (button, checked) -> {
+                            prefs.edit().putBoolean(PhoneProfile.ENABLED, checked).apply();
+                            button.post(this::render);
+                        });
+            }
+            PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
+                    prefs.getInt(PhoneDisplay.SCALE, fast ? 2 : 3));
+            phoneDisplay = display;
             phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
@@ -1595,6 +1616,15 @@ public final class SettingsActivity extends Activity {
                         hint = getString(R.string.phone_next_boot);
                         render();
                     });
+            String renderer = prefs.getString("last-renderer", "");
+            if (!renderer.isEmpty()) {
+                String driver = renderer.equals("system") ? getString(R.string.render_system)
+                        : renderer.equals("CPU") || renderer.equals("cpu") ? "CPU" : renderer;
+                int mask = prefs.getInt("last-mask", 0);
+                String schedule = mask == 0 ? getString(R.string.schedule_auto)
+                        : getString(R.string.schedule_cores, Integer.bitCount(mask));
+                ui.footer(screen, getString(R.string.render_last, driver, schedule, prefs.getInt("boot-scale", 3)));
+            }
             // The default is worth knowing only while these still are; a choice just made says what it takes.
             ui.footer(screen, hint != null ? hint : getString(R.string.display_next_boot));
             ui.switchRow(group(null), getString(R.string.phone_pixel_perfect),
@@ -1712,6 +1742,8 @@ public final class SettingsActivity extends Activity {
             final Gpu.DriverMode shown = driver;
             row(gpu, getString(R.string.settings_gpu_driver), getString(shown.label),
                     v -> chooseDriverMode(shown));
+            if (Device.current(this) == Device.PHONE && Gpu.phoneProfileAvailable(this))
+                ui.footer(gpu, getString(R.string.phone_gpu_detail));
             if (Gpu.carriesTurnip(this))
                 ui.row(gpu, getString(R.string.settings_turnip_mode),
                         getString(R.string.settings_turnip_detail, getString(mode.label)),
@@ -1779,9 +1811,19 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(g, getString(R.string.settings_right_edge_home),
                     getString(rightHome ? R.string.settings_right_edge_home_on : R.string.settings_right_edge_home_off),
                     rightHome, (button, checked) -> {
-                        prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, checked).apply();
+                        prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, checked)
+                                .putInt(EdgeAction.RIGHT, checked ? EdgeAction.HOME : EdgeAction.BACK).apply();
                         button.post(this::render);
                     });
+            boolean trayOn = prefs.getBoolean(MainActivity.TRAY, false);
+            ui.switchRow(g, getString(R.string.settings_quick_tray),
+                    getString(trayOn ? R.string.settings_quick_tray_on : R.string.settings_quick_tray_off),
+                    trayOn, (button, checked) -> {
+                        prefs.edit().putBoolean(MainActivity.TRAY, checked).apply();
+                        button.post(this::render);
+                    });
+            edgeRow(g, prefs, true);
+            edgeRow(g, prefs, false);
             boolean pinScreen = prefs.getBoolean(MainActivity.PIN_SCREEN, false);
             ui.switchRow(g, getString(R.string.settings_pin_screen),
                     getString(pinScreen ? R.string.settings_pin_screen_on : R.string.settings_pin_screen_off),
@@ -2179,6 +2221,22 @@ public final class SettingsActivity extends Activity {
             Device.MacResolutionCap.fromMaxWidth(choiceCaps[which]).save(this);
             render();
         });
+    }
+
+    private void edgeRow(LinearLayout group, android.content.SharedPreferences prefs, boolean left) {
+        String key = left ? EdgeAction.LEFT : EdgeAction.RIGHT;
+        String title = getString(left ? R.string.nav_left : R.string.nav_right);
+        String[] names = {getString(R.string.nav_home), getString(R.string.nav_back), getString(R.string.nav_native)};
+        int selected;
+        if (prefs.contains(key)) selected = EdgeAction.checked(prefs.getInt(key, EdgeAction.HOME));
+        else if (left) selected = EdgeAction.BACK;
+        else selected = MainActivity.rightEdgeForwardsToIos(this) ? EdgeAction.BACK : EdgeAction.HOME;
+        row(group, title, names[selected], v -> ui.choose(title, names, selected, which -> {
+            prefs.edit().putInt(key, which).apply();
+            if (!left)
+                prefs.edit().putBoolean(MainActivity.RIGHT_EDGE_HOME, which == EdgeAction.HOME).apply();
+            render();
+        }));
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {

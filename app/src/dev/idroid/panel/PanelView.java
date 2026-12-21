@@ -251,7 +251,8 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private final RectF screen = new RectF();
     private int exclusionWidth, exclusionHeight;  // main thread: last bounds sent to gesture exclusion
     private int exclusionLeftW, exclusionRightW;
-    private boolean exclusionRightEdge;
+    private boolean exclusionLeftEdge, exclusionRightEdge;
+    private int exclusionCentre;       // main thread: the middle of the excluded band's height
     private float exclusionDensity;
     private boolean exclusionActive;   // main thread: whether non-empty exclusion rects are applied
     private final AtomicBoolean controlsRefreshQueued = new AtomicBoolean();
@@ -259,6 +260,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         controlsRefreshQueued.set(false);
         updateControls();
     };
+    /**
+     * Where the quick tray's handle is on the screen (the window's coordinates, which are this
+     * view's), or null. On the left edge its band follows the handle: the edge's exclusion is
+     * 200 dp in all, and the handle needs its 88 dp of it, so the band cannot stay mid-screen.
+     */
+    private volatile Rect trayHandle;
     private final Paint bitmapPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private Bitmap cursorBitmap;  // guarded by lock (CPU fallback)
     private byte[] cursorRgba;    // guarded by lock
@@ -306,6 +313,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     private volatile boolean failed;  // the boot ended: the word and its reason are the screen, and the layer is hidden
     private final Object drawLock = new Object();  // one drawing at a time: the link's thread, the main one, a boot's
     private PanelLink link;
+    private volatile Runnable iosState;  // told when iOS comes to the panel or goes: the quick tray
 
     private final BootAnimation animation = new BootAnimation();
     private boolean bootShown;  // guarded by lock; once per iOS boot, even across panel loss
@@ -568,6 +576,34 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (Build.VERSION.SDK_INT >= 29) updateGestureExclusion(getWidth(), getHeight());
     }
 
+    /** Tells the panel where the quick tray's handle is, or that it is nowhere (null). */
+    void setTrayHandle(Rect rect) {
+        trayHandle = rect == null ? null : new Rect(rect);
+        refreshControls();
+    }
+
+    private boolean customEdges;
+    private int leftAction = EdgeAction.BACK, rightAction = EdgeAction.HOME;
+
+    /** Reads the saved edge actions; an edge not saved keeps the upstream default (left Back, right by the device). */
+    void configureEdges(android.content.SharedPreferences prefs) {
+        customEdges = true;
+        leftAction = prefs.contains(EdgeAction.LEFT)
+                ? EdgeAction.checked(prefs.getInt(EdgeAction.LEFT, EdgeAction.BACK)) : EdgeAction.BACK;
+        rightAction = prefs.contains(EdgeAction.RIGHT)
+                ? EdgeAction.checked(prefs.getInt(EdgeAction.RIGHT, EdgeAction.HOME))
+                : (MainActivity.rightEdgeForwardsToIos(getContext()) ? EdgeAction.BACK : EdgeAction.HOME);
+        exclusionWidth = -1;
+        updateControls();
+    }
+
+    int edgeAction(int edge) {
+        if (edge == EDGE_LEFT) return customEdges ? leftAction : EdgeAction.BACK;
+        if (edge == EDGE_RIGHT) return customEdges ? rightAction
+                : (MainActivity.rightEdgeForwardsToIos(getContext()) ? EdgeAction.BACK : EdgeAction.HOME);
+        return EdgeAction.HOME;
+    }
+
     void onDensityChanged() {
         if (zoomButton != null) {
             float d = getResources().getDisplayMetrics().density;
@@ -615,12 +651,13 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     }
 
     /**
-     * Excludes 200 dp (Android's per-edge cap) along the left edge — and along the right edge
-     * where the user turned right-edge-to-Home off — from Android system Back gestures while iOS is
-     * showing, and clears exclusions while iOS is unavailable so Android Back still exits the task
-     * during boot, sleep, or disconnect. Width scales up to Android's active system-gesture inset
-     * so high Back-sensitivity settings stay covered, and the strip sits in the lower-middle thumb
-     * zone where horizontal swipes naturally land.
+     * Excludes 200 dp (Android's per-edge cap) along each edge whose action is not Home — the left
+     * edge by default, and the right edge where the user turned right-edge-to-Home off — from
+     * Android system Back gestures while iOS is showing, and clears exclusions while iOS is
+     * unavailable so Android Back still exits the task during boot, sleep, or disconnect. Width
+     * scales up to Android's active system-gesture inset so high Back-sensitivity settings stay
+     * covered, and the strip sits in the lower-middle thumb zone where horizontal swipes naturally
+     * land, or where the quick tray's handle is when it is on the left edge.
      */
     @android.annotation.TargetApi(29)
     @SuppressWarnings("deprecation")
@@ -630,6 +667,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 exclusionActive = false;
                 exclusionWidth = exclusionHeight = 0;
                 exclusionLeftW = exclusionRightW = 0;
+                exclusionCentre = 0;
                 setSystemGestureExclusionRects(Collections.emptyList());
             }
             return;
@@ -650,20 +688,27 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int rightW = Math.min(width / 2, Math.max(minW, sysRight));
         int exclH = Math.min(height, (int) (GESTURE_EXCLUSION_HEIGHT_DP * density));
         if (leftW <= 0 || exclH <= 0) return;
-        boolean excludeRight = MainActivity.rightEdgeForwardsToIos(getContext());
+        boolean excludeLeft = edgeAction(EDGE_LEFT) != EdgeAction.HOME;
+        boolean excludeRight = edgeAction(EDGE_RIGHT) != EdgeAction.HOME;
+        int centre = Math.round(height * 0.55f);
+        Rect tray = trayHandle;
+        if (tray != null && tray.right <= width / 2) centre = (tray.top + tray.bottom) / 2;
         if (exclusionActive && width == exclusionWidth && height == exclusionHeight
                 && leftW == exclusionLeftW && rightW == exclusionRightW
-                && excludeRight == exclusionRightEdge && density == exclusionDensity) return;
+                && excludeLeft == exclusionLeftEdge && excludeRight == exclusionRightEdge
+                && centre == exclusionCentre && density == exclusionDensity) return;
         exclusionActive = true;
         exclusionWidth = width;
         exclusionHeight = height;
         exclusionLeftW = leftW;
         exclusionRightW = rightW;
+        exclusionLeftEdge = excludeLeft;
         exclusionRightEdge = excludeRight;
+        exclusionCentre = centre;
         exclusionDensity = density;
-        int exclTop = Math.max(0, Math.min(height - exclH, Math.round(height * 0.55f - exclH / 2f)));
-        java.util.ArrayList<Rect> rects = new java.util.ArrayList<>(excludeRight ? 2 : 1);
-        rects.add(new Rect(0, exclTop, leftW, exclTop + exclH));
+        int exclTop = Math.max(0, Math.min(height - exclH, centre - exclH / 2));
+        java.util.ArrayList<Rect> rects = new java.util.ArrayList<>(2);
+        if (excludeLeft) rects.add(new Rect(0, exclTop, leftW, exclTop + exclH));
         if (excludeRight && rightW > 0) rects.add(new Rect(width - rightW, exclTop, width, exclTop + exclH));
         setSystemGestureExclusionRects(rects);
     }
@@ -963,10 +1008,16 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (touchMouse != null) touchMouse.cancel(now);
         if (link == null) return;
         for (int f = 0; f < MAX_FINGERS; f++) {
-            if (pointerOfFinger[f] == -1 || pointerOfFinger[f] == SYNTHETIC) continue;
+            if (pointerOfFinger[f] == -1 || pointerOfFinger[f] == SYNTHETIC || pointerOfFinger[f] == QUICK) continue;
             if (!rim.cancel(f)) link.touch(now, f, PanelLink.CANCEL, fingerX[f], fingerY[f], touchMode != MacTouchMode.TOUCHSCREEN);
             pointerOfFinger[f] = -1;
         }
+        if (quickFinger >= 0 && pointerOfFinger[quickFinger] == QUICK) {
+            // A slot a finger of the user's has taken is the loop's, and was cancelled there.
+            link.touch(now, quickFinger, PanelLink.CANCEL, fingerX[quickFinger], fingerY[quickFinger], false);
+            pointerOfFinger[quickFinger] = -1;
+        }
+        quickFinger = -1;
         if (stylusPointerId >= 0) {
             link.stylus(now, PanelLink.STYLUS_CANCEL, 0, stylusX, stylusY, 0f, 0f, 0f);
             stylusPointerId = -1;
@@ -974,6 +1025,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (waking) {
             waking = false;
             refreshControls();
+            notifyIosState();
             link.key(PanelLink.USAGE_POWER, false);
         }
     }
@@ -1552,6 +1604,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * the animation's state moved on to then. Holds lock.
      */
     private float iosShown(long now) {
+        long before = splashStart, beforeFade = splashFade;
         if (!up(now)) {
             splashFade = 0;
             if (!bootShown && splashStart == 0 && now - downSince >= SPLASH_AFTER_MS) splashStart = now;
@@ -1567,6 +1620,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         // The panel disappears several seconds before launchd finishes Power Off.
         // Replaying the intro here makes the shutdown look like another boot.
         if (!mac && !watch && splashStart == 0 && up(now)) bootShown = true;
+        if (splashStart != before || splashFade != beforeFade) notifyIosState();
         return shown(now);
     }
 
@@ -1766,6 +1820,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         placeLayer();
         draw();
         refreshControls();
+        notifyIosState();
         post(() -> {
             if (source != link) return;
             panelKnown = true;
@@ -1921,6 +1976,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         draw();
         post(this::keepMoving);
         refreshControls();
+        notifyIosState();
     }
 
     /** Whether iOS's Home Screen is up, its boot screen gone (HomeReady). Any thread. */
@@ -1975,6 +2031,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         java.util.Arrays.fill(pointerOfFinger, -1);
         rim.reset();  // a finger held was the last connection's: its slot may be another's now
         backFinger = -1;
+        quickFinger = -1;
         waking = backEnding = false;
         if (!watch && !mac) {
             mice.connect(connection != 0);
@@ -2249,6 +2306,105 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         link.key(PanelLink.USAGE_HOME, false);
     }
 
+    // ---- the quick tray's actions ----
+    //
+    // iOS has no buttons for Home, the app switcher or Control Center: its Home key is a HID
+    // usage (what Android's Back goes through), and the other two are the swipes an iPhone's
+    // glass makes from its edges. The tray sends those; each begins at the rim, as a finger
+    // coming in over it, which is what iOS recognizes the swipe by.
+
+    /** A finger slot held by a quick gesture, not by a pointer (the back swipe's is -2). */
+    private static final int QUICK = -3;
+    private int quickFinger = -1;      // main thread: the slot of the gesture under way
+
+    /** iOS's Home key, as Android's Back takes it (MainActivity.backWithoutGesture). */
+    void quickHome() {
+        home();
+    }
+
+    /** A swipe in from the left edge: iOS's back in an app. */
+    void quickBack() {
+        quickSwipe(0f, 0.5f, 0.75f, 0.5f, 10, 16, 0);
+    }
+
+    /** A swipe up from the bottom edge that pauses: iOS's app switcher. */
+    void quickSwitcher() {
+        quickSwipe(0.5f, 1f, 0.5f, 0.58f, 8, 16, 450);
+    }
+
+    /** A swipe down from the top right corner: iOS's Control Center. */
+    void quickControlCenter() {
+        quickSwipe(0.92f, 0f, 0.92f, 0.58f, 14, 16, 0);
+    }
+
+    /**
+     * A synthetic swipe on the panel, 0..1 each way, with a pause before the finger lifts
+     * (holdMs), one at a time. It takes a slot no finger holds (the back swipe's own is not
+     * free while it lasts), and gives it up when a finger of the user's takes it: iOS has then
+     * cancelled the contact, and what is left of the swipe must not move the new one.
+     */
+    private void quickSwipe(float x0, float y0, float x1, float y1, int steps, int stepMs, int holdMs) {
+        if (!showsIos() || quickFinger >= 0) return;
+        final int f = quickSlot();
+        if (f < 0) return;
+        quickFinger = f;
+        final long t0 = System.nanoTime();
+        sendNorm(t0, f, PanelLink.DOWN, x0, y0);
+        for (int i = 1; i <= steps; ++i) {
+            final float k = (float) i / steps;
+            postDelayed(() -> {
+                if (!quickHeld(f) || !showsIos()) return;
+                sendNorm(System.nanoTime(), f, PanelLink.MOVE, x0 + (x1 - x0) * k, y0 + (y1 - y0) * k);
+            }, (long) i * stepMs);
+        }
+        postDelayed(() -> {
+            if (!quickHeld(f)) return;
+            sendNorm(System.nanoTime(), f, PanelLink.UP, x1, y1);
+            pointerOfFinger[f] = -1;
+            quickFinger = -1;
+        }, (long) steps * stepMs + holdMs);
+    }
+
+    /** A slot no finger holds, physical or synthetic, taken for the quick gesture. */
+    private int quickSlot() {
+        for (int f = 0; f < MAX_FINGERS; ++f) {
+            if (pointerOfFinger[f] == -1) {
+                pointerOfFinger[f] = QUICK;
+                return f;
+            }
+        }
+        return -1;
+    }
+
+    /** Whether slot f is still the quick gesture's: a finger coming down takes a free slot. */
+    private boolean quickHeld(int f) {
+        if (quickFinger != f) return false;
+        if (pointerOfFinger[f] == QUICK) return true;
+        quickFinger = -1;  // taken, and iOS has cancelled the contact
+        return false;
+    }
+
+    /** A touch on the panel at 0..1 each way, without this view's own rectangle to map through. */
+    private void sendNorm(long nanos, int finger, int phase, float x, float y) {
+        fingerX[finger] = Math.max(0f, Math.min(1f, x));
+        fingerY[finger] = Math.max(0f, Math.min(1f, y));
+        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], false);
+    }
+
+    /**
+     * A listener told (on the main thread) when iOS comes to the panel or goes, so that
+     * something beside the picture (the quick tray) can show itself with it.
+     */
+    void setIosStateListener(Runnable r) {
+        iosState = r;
+        post(() -> { if (r != null) r.run(); });
+    }
+
+    private void notifyIosState() {
+        Runnable r = iosState;
+        if (r != null) post(r);
+    }
+
     /** iOS is on the panel, to take a back gesture. */
     boolean showsIos() {
         if (link == null || !panelOn || waking) return false;
@@ -2273,6 +2429,9 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
     /** How far from a side edge a finger comes down for Android's back gesture, at most. */
     private static final float BACK_EDGE_DP = 64f;
     private float downX = -1;  // main thread: where the touch under way came down, -1: none
+    private float edgeY;
+    private boolean singleEdge;
+    private long takenAt;
     private int takenEdge;     // main thread: see takenEdge()
 
     /**
@@ -2284,13 +2443,19 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             downX = e.getX();
+            edgeY = e.getY();
+            singleEdge = showsIos() && e.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER;
             takenEdge = EDGE_NONE;
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
+            singleEdge = false;
         } else if (action == MotionEvent.ACTION_UP) {
             downX = -1;
         } else if (action == MotionEvent.ACTION_CANCEL && downX >= 0) {
+            takenAt = SystemClock.uptimeMillis();
             float edge = Math.min(getWidth() / 4f, BACK_EDGE_DP * getResources().getDisplayMetrics().density);
             takenEdge = downX <= edge ? EDGE_LEFT : downX >= getWidth() - edge ? EDGE_RIGHT : EDGE_NONE;
             downX = -1;
+            singleEdge = false;
         }
     }
 
@@ -2300,7 +2465,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * Asked once: the answer is forgotten.
      */
     int takenEdge() {
-        int edge = takenEdge;
+        int edge = SystemClock.uptimeMillis() - takenAt <= 2000 ? takenEdge : EDGE_NONE;
         takenEdge = EDGE_NONE;
         return edge;
     }
@@ -2644,6 +2809,17 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
         if (mac && handleMouseEvent(e, getWidth(), getHeight(), false)) return true;
         if (mac && e.getActionMasked() == MotionEvent.ACTION_DOWN) mouseHasLast = false;
+        // An edge left to Android's own gesture never reaches here (it cancels the touch); one
+        // Android did not take that is a full inward swipe does what the edge's action says.
+        if (singleEdge && e.getActionMasked() == MotionEvent.ACTION_UP && showsIos()
+                && EdgeAction.inward(downX, edgeY, e.getX(), e.getY(), getWidth(),
+                        getResources().getDisplayMetrics().density)
+                && edgeAction(downX < getWidth() / 2f ? EDGE_LEFT : EDGE_RIGHT) == EdgeAction.HOME) {
+            noteEdge(e);
+            cancelTouches();
+            home();
+            return true;
+        }
         noteEdge(e);  // before the pose: the edge is this screen's, not the turned panel's
         android.graphics.Matrix back = null;
         if (hasPoseSource && canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
@@ -2777,6 +2953,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
                 refreshControls();
                 if (wakingPressed) link.key(PanelLink.USAGE_POWER, false);
                 wakingPressed = false;
+                notifyIosState();
             }
             return true;
         }

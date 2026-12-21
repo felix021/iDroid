@@ -86,7 +86,12 @@ final class Gpu {
         }
 
         static DriverMode current(Context c) {
-            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, AUTO.name());
+            String saved = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getString(PREF, null);
+            // perf3–6 stored the phone override separately. New settings take precedence.
+            if (saved == null && Device.current(c) == Device.PHONE)
+                saved = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE)
+                        .getString(PhoneProfile.DRIVER, AUTO.name());
+            if (saved == null) return AUTO;
             try { return valueOf(saved); }
             catch (IllegalArgumentException e) { return AUTO; }
         }
@@ -204,8 +209,31 @@ final class Gpu {
      * (iPad), and otherwise after gpu-host is listening and before inspecting root state
      * (wallpaper cache and camera provider) so guest preparation can overlap Vulkan startup.
      */
+    // One instance per boot. Only a full Turnip compositor gets the UI affinity.
+    static final class PhoneBoot {
+        final boolean enabled;
+        final int mask;
+        int applied;
+        String renderer = "CPU";
+
+        PhoneBoot(boolean enabled) {
+            this.enabled = enabled;
+            mask = enabled && new File("/system/bin/taskset").canExecute() ? PhoneProfile.detect() : 0;
+        }
+    }
+
     static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
             boolean enableCamera, Runnable beforeOptions) {
+        return start(c, home, display, lighter, enableCamera, beforeOptions, new PhoneBoot(false));
+    }
+
+    /**
+     * Same as {@link #start(Context, File, PhoneDisplay, PhoneDisplay, boolean, Runnable)}, with the
+     * phone performance profile's per-boot state.
+     */
+    static List<String> start(Context c, File home, PhoneDisplay display, PhoneDisplay lighter,
+            boolean enableCamera, Runnable beforeOptions, PhoneBoot phone) {
+        if (phone == null) phone = new PhoneBoot(false);
         if (!supportsHost()) return Collections.emptyList();
         String libs = c.getApplicationInfo().nativeLibraryDir;
         File host = new File(libs, HOST);
@@ -215,6 +243,9 @@ final class Gpu {
         try {
             DriverPolicy policy = DriverPolicy.current(c, home);
             Device device = policy.device;
+            DriverMode chosen = preferred(policy.driver, phone.enabled, phone.mask);
+            if (chosen != policy.driver)
+                policy = new DriverPolicy(device, chosen, policy.turnip, policy.appsOnly);
             File bundleDst = new File(home, "root/System/Library/Extensions/reims-graphics.bundle");
             String bundleAsset = device == Device.WATCH ? WATCH_BUNDLE : device == Device.MAC ? MAC_BUNDLE : BUNDLE;
             if (device.tvos()) {
@@ -241,6 +272,8 @@ final class Gpu {
                 // host's options (-v, --trace: a line for each command buffer), after
                 // the driver's, so that they can change them. Production boots omit -v.
                 List<String> cmd = a.command(libs, host, policy.turnip);
+                int mask = a.driver == Driver.TURNIP && a.probe == Probe.YES ? phone.mask : 0;
+                if (mask != 0) cmd.addAll(0, java.util.Arrays.asList("/system/bin/taskset", Integer.toHexString(mask)));
                 cmd.addAll(hostFlags(home));
                 PhoneDisplay drawn = a.probe.cpuRendering() ? lighter : display;
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
@@ -263,9 +296,19 @@ final class Gpu {
                 Process p = launch(cmd, dir, log, a.small);
                 // It listens once it has its device: a moment where there is one.
                 if (listens(p, log, from, socket)) {
+                    // The shim can open the system loader when the custom driver fails.
+                    // Retry as a system attempt without the Turnip-only taskset.
+                    if (device == Device.PHONE && a.driver == Driver.TURNIP
+                            && says(log, from, "libidroid_vulkan: no driver ")) {
+                        if (!end(p)) break;
+                        continue;
+                    }
                     Probe probe = a.effectiveProbe(policy.device, policy.appsOnly, log, from);
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + probe + ")");
                     remember(c, home, a, policy.driver, !timedOut);
+                    phone.applied = mask;
+                    phone.renderer = probe == Probe.APPS || probe == Probe.SERVICES ? "CPU"
+                            : a.driver == Driver.SYSTEM ? "system" : a.driver.label;
                     if (beforeOptions != null && !prepDone) {
                         beforeOptions.run();
                         prepDone = true;
@@ -628,6 +671,15 @@ final class Gpu {
                 && says(new File(home, "gpu-host.log"), 0, "(rt-device-lost)");
     }
 
+    static boolean phoneProfileAvailable(Context c) {
+        return supportsHost() && carriesTurnip(c) && new File("/dev/kgsl-3d0").exists();
+    }
+
+    static DriverMode preferred(DriverMode chosen, boolean profile, int mask) {
+        if (chosen != DriverMode.AUTO || !profile) return chosen;
+        return mask == 0 ? DriverMode.SYSTEM : DriverMode.TURNIP;
+    }
+
     static boolean carriesTurnip(Context c) {
         return hasDriver(c, Driver.TURNIP);
     }
@@ -844,6 +896,8 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120, 120),
+        HZ90(R.string.settings_refresh_90, R.string.settings_refresh_90, 90),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 

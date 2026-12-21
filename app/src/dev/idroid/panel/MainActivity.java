@@ -217,11 +217,20 @@ public final class MainActivity extends Activity {
 
     /** The watch's case around its panel, with the Digital Crown and the side button (WatchCase). */
     private WatchCase watchCase;
+    /** The phone's quick actions at an edge of the panel (QuickTray). */
+    private QuickTray tray;
 
     private android.view.View withWatchCase(PanelView panel) {
         android.widget.FrameLayout all = new android.widget.FrameLayout(this);
         all.addView(panel);
         all.addView(watchCase = new WatchCase(this, panel, () -> link));
+        return all;
+    }
+
+    private android.view.View withQuickTray(android.view.View content) {
+        android.widget.FrameLayout all = new android.widget.FrameLayout(this);
+        all.addView(content);
+        all.addView(tray = new QuickTray(this, panel));
         return all;
     }
 
@@ -466,6 +475,7 @@ public final class MainActivity extends Activity {
             if (device == Device.PAD || device == Device.HOMEVIEW) content = panel.withZoomButton();
             else content = Build.VERSION.SDK_INT >= 30 ? aboveNavigationBar(panel) : panel;
             if (tv) content = withTvControls(panel, content);
+            if (device == Device.PHONE) content = withQuickTray(content);
         }
         root.addView(content, new android.widget.FrameLayout.LayoutParams(
                 android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
@@ -528,10 +538,30 @@ public final class MainActivity extends Activity {
     }
 
     /**
+     * What a completed back does on an edge: the action the edge is set to, or the device's default
+     * (left Back, right by rightEdgeForwardsToIos). A back from no edge is Home (or the button's).
+     */
+    private void finishEdge(int edge) {
+        if (mac || !panel.showsIos()) {
+            backWithoutGesture();
+            return;
+        }
+        if (edge == PanelView.EDGE_NONE) {
+            backWithoutGesture();
+            return;
+        }
+        int action = panel.edgeAction(edge);
+        if (action == EdgeAction.HOME) {
+            backWithoutGesture();
+        } else if (action == EdgeAction.BACK) {
+            boolean right = edge == PanelView.EDGE_RIGHT;
+            if (panel.backStart(right ? panel.getWidth() : 0, panel.getHeight() / 2f, right)) panel.backEnd(true);
+        }
+    }
+
+    /**
      * A back before Android 14, which says nothing of its gesture: the panel saw where the touch
-     * that became it came down (PanelView.takenEdge). From the right edge it is Home, as on
-     * Android 14; from the left edge it is nothing on iOS, as before (the middle of that edge is
-     * iOS's own, PanelView.updateGestureExclusion). With no such touch it is the button's, so
+     * that became it came down (PanelView.takenEdge). With no such touch it is the button's, so
      * Home, where Android has a back button: where it navigates by gestures, or does not say how,
      * the gesture was one the panel did not see (begun over a system bar, say) and its edge is
      * not known, so nothing is done rather than a Home that a swipe from the left did not ask for.
@@ -546,15 +576,8 @@ public final class MainActivity extends Activity {
             return;
         }
         int edge = panel.takenEdge();
-        if (edge == PanelView.EDGE_RIGHT) {
-            if (rightEdgeForwardsToIos(this)) {
-                if (panel.backStart(panel.getWidth(), panel.getHeight() / 2f, true)) panel.backEnd(true);
-            } else {
-                backWithoutGesture();
-            }
-            return;
-        }
-        if (edge == PanelView.EDGE_NONE && hasBackButton()) backWithoutGesture();
+        if (edge != PanelView.EDGE_NONE) finishEdge(edge);
+        else if (hasBackButton()) backWithoutGesture();
     }
 
     /**
@@ -594,16 +617,17 @@ public final class MainActivity extends Activity {
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT,
                 new OnBackAnimationCallback() {
                     private boolean following;   // a gesture under way, which iOS takes
-                    private boolean fromEdge;    // a gesture from an edge owned by iOS (taken or not)
+                    private int edge = PanelView.EDGE_NONE;
 
                     @Override
                     public void onBackStarted(BackEvent e) {
                         int swipeEdge = e.getSwipeEdge();
-                        boolean left = swipeEdge == BackEvent.EDGE_LEFT;
-                        boolean rightForIos = swipeEdge == BackEvent.EDGE_RIGHT && rightEdgeForwardsToIos(MainActivity.this);
-                        fromEdge = !mac && (left || rightForIos);
+                        edge = swipeEdge == BackEvent.EDGE_LEFT ? PanelView.EDGE_LEFT
+                                : swipeEdge == BackEvent.EDGE_RIGHT ? PanelView.EDGE_RIGHT : PanelView.EDGE_NONE;
+                        boolean back = !mac && edge != PanelView.EDGE_NONE
+                                && panel.edgeAction(edge) == EdgeAction.BACK;
                         float[] at = inPanel(e);
-                        following = fromEdge && panel.backStart(at[0], at[1], rightForIos);
+                        following = back && panel.backStart(at[0], at[1], edge == PanelView.EDGE_RIGHT);
                     }
 
                     @Override
@@ -617,16 +641,19 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onBackCancelled() {
                         if (following) panel.backEnd(false);
-                        following = fromEdge = false;
+                        following = false;
+                        edge = PanelView.EDGE_NONE;
+                        panel.takenEdge();
                     }
 
                     @Override
                     public void onBackInvoked() {
-                        boolean wasFollowing = following, wasFromEdge = fromEdge;
-                        following = fromEdge = false;
+                        boolean wasFollowing = following;
+                        int at = edge;
+                        following = false;
+                        edge = PanelView.EDGE_NONE;
                         if (wasFollowing) panel.backEnd(true);
-                        // An edge swipe meant for iOS that iOS did not take is no Home either.
-                        else if (!wasFromEdge || !panel.showsIos()) backWithoutGesture();
+                        else finishEdge(at == PanelView.EDGE_NONE ? panel.takenEdge() : at);
                     }
                 });
     }
@@ -978,6 +1005,8 @@ public final class MainActivity extends Activity {
     }
 
     static final String PIP = "picture-in-picture";
+    /** Settings' switch for the quick tray ("panel" preferences, off until asked for). */
+    static final String TRAY = "quick-tray";
     /** Opt-in: normal AudioTrack path so system audio effects (Dolby, spatial) apply. */
     static final String AUDIO_EFFECTS = "audio-effects";
     private boolean resumed;
@@ -1239,6 +1268,8 @@ public final class MainActivity extends Activity {
         bluetooth.focus(hasWindowFocus() && !isInPictureInPictureMode());
         syncGuestDisplay();
         syncDisplayRefreshRate();
+        if (quickActions != null && panel != null)
+            panel.configureEdges(getSharedPreferences("panel", MODE_PRIVATE));
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
@@ -1253,6 +1284,7 @@ public final class MainActivity extends Activity {
         updatePip();
         applyPanelBrightness();
         applyImmersiveMode();
+        if (tray != null) tray.refresh();
         if (panel != null) panel.refreshGestureExclusion();
         syncPerformanceOverlay(isInPictureInPictureMode());
         registerLockReceiver();
